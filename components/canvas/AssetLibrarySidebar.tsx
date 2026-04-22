@@ -254,6 +254,7 @@ export function AssetLibrarySidebar({ sceneId }: AssetLibrarySidebarProps) {
                   <img
                     src={asset.imageUrl}
                     alt={asset.name}
+                    crossOrigin="anonymous"
                     className="w-full h-full object-cover"
                   />
                 ) : (

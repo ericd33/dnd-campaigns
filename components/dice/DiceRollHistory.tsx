@@ -3,9 +3,11 @@
 import { useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { Id } from "../../convex/_generated/dataModel";
+import { isNatural1, isNatural20 } from "./diceUtils";
 
 interface DiceRollHistoryProps {
   campaignId: Id<"campaigns">;
+  pendingRollId?: Id<"diceRolls"> | null;
 }
 
 type DiceType = "d4" | "d6" | "d8" | "d10" | "d12" | "d20" | "d100";
@@ -25,7 +27,10 @@ interface DiceRoll {
   createdAt: number;
 }
 
-export function DiceRollHistory({ campaignId }: DiceRollHistoryProps) {
+export function DiceRollHistory({
+  campaignId,
+  pendingRollId,
+}: DiceRollHistoryProps) {
   const rolls = useQuery(api.diceRolls.listRecent, {
     campaignId,
     limit: 50,
@@ -50,75 +55,64 @@ export function DiceRollHistory({ campaignId }: DiceRollHistoryProps) {
   }
 
   return (
-    <div className="flex-1 overflow-y-auto p-3 space-y-3">
-      {(rolls as DiceRoll[]).map((roll) => (
-        <div
-          key={roll._id}
-          className="bg-slate-700/50 rounded-lg p-3 border border-slate-600/50 hover:bg-slate-700/70 transition-colors"
-        >
-          {/* Header with avatar and name */}
-          <div className="flex items-start gap-2 mb-2">
-            <div className="flex-shrink-0 w-7 h-7 bg-slate-600 rounded-full flex items-center justify-center text-xs font-bold text-white">
-              {(roll.userName ?? "?").charAt(0).toUpperCase()}
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-300">
-                  {roll.userName ?? "Unknown"}
-                </span>
-                <span className="text-xs text-slate-500 flex-shrink-0">
-                  {formatTime(roll.createdAt)}
-                </span>
-              </div>
-              {roll.label && (
-                <p className="text-xs text-slate-400 mt-0.5">{roll.label}</p>
-              )}
-            </div>
-          </div>
-
-          {/* Roll details and result */}
-          <div className="flex items-end justify-between gap-2">
-            <div>
-              <div className="text-xs text-slate-400 leading-snug">
-                {roll.count}
-                {roll.diceType}
-                {roll.modifier !== 0 &&
-                  ` ${roll.modifier >= 0 ? "+" : ""}${roll.modifier}`}
-              </div>
-              <div className="text-xs text-slate-500">
-                [{roll.results.join(", ")}]
-              </div>
-            </div>
-
-            {/* Result number - large and prominent */}
-            <div className="text-right">
-              <div
-                className={`text-2xl font-bold ${
-                  isNatural20(roll)
+    <div className="flex-1 overflow-y-auto px-2 py-1 divide-y divide-slate-700/50">
+      {(rolls as DiceRoll[]).map((roll) => {
+        const isPending = roll._id === pendingRollId;
+        const nat20 = !isPending && isNatural20(roll);
+        const nat1 = !isPending && isNatural1(roll);
+        const notation = `${roll.count}${roll.diceType}${
+          roll.modifier !== 0
+            ? `${roll.modifier >= 0 ? "+" : ""}${roll.modifier}`
+            : ""
+        }`;
+        return (
+          <div
+            key={roll._id}
+            className="flex items-center gap-2 py-1 text-xs hover:bg-slate-700/40 rounded px-1"
+            title={
+              isPending
+                ? undefined
+                : `${roll.userName ?? "Unknown"} • ${notation} = [${roll.results.join(
+                    ", "
+                  )}] • ${formatTime(roll.createdAt)}`
+            }
+          >
+            <span className="text-slate-400 truncate max-w-[70px]">
+              {roll.userName ?? "?"}
+            </span>
+            <span className="text-slate-500">{notation}</span>
+            {!isPending && (
+              <span className="text-slate-600 truncate">
+                [{roll.results.join(",")}]
+              </span>
+            )}
+            <span className="flex-1" />
+            {isPending ? (
+              <span className="flex items-center gap-1 text-amber-400">
+                <div className="w-3 h-3 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
+                <span className="text-[11px]">Rolling…</span>
+              </span>
+            ) : (
+              <span
+                className={`font-bold tabular-nums ${
+                  nat20
                     ? "text-green-400"
-                    : isNatural1(roll)
+                    : nat1
                     ? "text-red-400"
                     : "text-amber-500"
                 }`}
               >
                 {roll.total}
-              </div>
-
-              {/* Natural 20/1 indicator */}
-              {isNatural20(roll) && (
-                <span className="text-xs text-green-400 font-bold">
-                  NATURAL 20!
-                </span>
-              )}
-              {isNatural1(roll) && (
-                <span className="text-xs text-red-400 font-bold">
-                  CRITICAL FAIL!
-                </span>
-              )}
-            </div>
+                {nat20 && <span className="ml-1 text-[10px]">NAT20</span>}
+                {nat1 && <span className="ml-1 text-[10px]">CRIT FAIL</span>}
+              </span>
+            )}
+            <span className="text-[10px] text-slate-600 flex-shrink-0 w-10 text-right">
+              {formatTime(roll.createdAt)}
+            </span>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -163,16 +157,3 @@ function formatTime(timestamp: number): string {
   });
 }
 
-interface Roll {
-  diceType: string;
-  count: number;
-  results: number[];
-}
-
-function isNatural20(roll: Roll): boolean {
-  return roll.diceType === "d20" && roll.count === 1 && roll.results[0] === 20;
-}
-
-function isNatural1(roll: Roll): boolean {
-  return roll.diceType === "d20" && roll.count === 1 && roll.results[0] === 1;
-}

@@ -3,73 +3,103 @@
 import { useState } from "react";
 import { Id } from "../../convex/_generated/dataModel";
 
+export type DiceType = "d4" | "d6" | "d8" | "d10" | "d12" | "d20" | "d100";
+
 interface DiceDrawerProps {
   campaignId: Id<"campaigns">;
-  onRoll: () => Promise<void>;
+  onRoll: (diceType: DiceType, count: number) => Promise<void>;
 }
 
-export function DiceDrawer({ campaignId, onRoll }: DiceDrawerProps) {
-  const [isRolling, setIsRolling] = useState(false);
+const DICE: { type: DiceType; label: string; color: string }[] = [
+  { type: "d4", label: "D4", color: "text-emerald-300" },
+  { type: "d6", label: "D6", color: "text-sky-400" },
+  { type: "d8", label: "D8", color: "text-violet-300" },
+  { type: "d20", label: "D20", color: "text-pink-300" },
+];
 
-  const handleDiceClick = async () => {
-    setIsRolling(true);
+function DiceIcon({ type, className }: { type: DiceType; className: string }) {
+  return (
+    <svg className={className} viewBox="0 0 100 100" fill="none" stroke="currentColor" strokeWidth="3" strokeLinejoin="round">
+      {type === "d4" && <polygon points="50,10 90,85 10,85" />}
+      {type === "d6" && <rect x="15" y="15" width="70" height="70" rx="4" />}
+      {type === "d8" && (
+        <>
+          <polygon points="50,8 90,50 50,92 10,50" />
+          <line x1="10" y1="50" x2="90" y2="50" strokeWidth="2" />
+        </>
+      )}
+      {type === "d20" && (
+        <>
+          <polygon points="50,5 95,30 95,70 50,95 5,70 5,30" />
+          <line x1="50" y1="5" x2="50" y2="95" strokeWidth="2" />
+          <line x1="5" y1="30" x2="95" y2="70" strokeWidth="2" />
+          <line x1="95" y1="30" x2="5" y2="70" strokeWidth="2" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+export function DiceDrawer({ campaignId: _campaignId, onRoll }: DiceDrawerProps) {
+  const [rollingType, setRollingType] = useState<DiceType | null>(null);
+  const [count, setCount] = useState(1);
+
+  const clampedCount = Math.max(1, Math.min(100, Math.floor(count) || 1));
+
+  const handleDiceClick = async (diceType: DiceType) => {
+    if (rollingType) return;
+    setRollingType(diceType);
     try {
-      await onRoll();
+      await onRoll(diceType, clampedCount);
     } catch (error) {
       console.error("Failed to roll:", error);
     } finally {
-      setIsRolling(false);
+      setRollingType(null);
     }
   };
 
   return (
-    <div className="flex flex-col gap-4 p-4">
-      <div className="text-sm text-slate-400 font-medium uppercase tracking-wide">
-        Roll D20
+    <div className="flex flex-col gap-3 p-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-sm text-slate-400 font-medium uppercase tracking-wide">
+          Roll Dice
+        </div>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400">
+          <span>Count</span>
+          <input
+            type="number"
+            min={1}
+            max={100}
+            value={count}
+            onChange={(e) => setCount(Number(e.target.value))}
+            onBlur={() => setCount(clampedCount)}
+            className="w-14 px-2 py-1 bg-slate-900 border border-slate-600 rounded text-center text-white text-sm focus:outline-none focus:border-amber-500"
+          />
+        </label>
       </div>
 
-      {/* D20 Button */}
-      <button
-        onClick={handleDiceClick}
-        disabled={isRolling}
-        className="relative flex flex-col items-center justify-center p-6 bg-slate-700 hover:bg-slate-600 disabled:bg-slate-600 disabled:opacity-50 rounded-lg transition-all"
-      >
-        {/* D20 Icon */}
-        <svg className="w-12 h-12 text-pink-300" viewBox="0 0 100 100" fill="none" stroke="currentColor" strokeWidth="2">
-          <circle cx="50" cy="50" r="35" />
-          <path d="M 50 15 L 85 50 L 50 85 L 15 50 Z" />
-          <line x1="50" y1="15" x2="50" y2="85" />
-          <line x1="15" y1="50" x2="85" y2="50" />
-        </svg>
+      <div className="grid grid-cols-4 gap-2">
+        {DICE.map(({ type, label, color }) => (
+          <button
+            key={type}
+            onClick={() => handleDiceClick(type)}
+            disabled={rollingType !== null}
+            className="relative flex flex-col items-center justify-center p-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 rounded-lg transition-all"
+          >
+            <DiceIcon type={type} className={`w-7 h-7 ${color}`} />
+            <div className="text-[11px] font-bold text-white mt-1">{label}</div>
 
-        {/* Label */}
-        <div className="text-lg font-bold text-white mt-3">D20</div>
+            {rollingType === type && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/30 rounded-lg">
+                <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+              </div>
+            )}
+          </button>
+        ))}
+      </div>
 
-        {/* Spinner overlay */}
-        {isRolling && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/20 rounded-lg">
-            <div className="animate-spin">
-              <svg
-                className="w-8 h-8 text-amber-500"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-                />
-              </svg>
-            </div>
-          </div>
-        )}
-      </button>
-
-      {/* Info text */}
       <div className="text-xs text-slate-500 text-center">
-        Click to roll and see the result on the map
+        Click a die to roll — everyone will see it
       </div>
     </div>
   );

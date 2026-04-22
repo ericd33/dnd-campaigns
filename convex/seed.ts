@@ -1,5 +1,8 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
+import { Scrypt } from "lucia";
+
+const TEST_PLAYER_PASSWORD = "password123";
 
 // Seed data for initial database population
 // Run with: npx convex run seed:seedDatabase
@@ -86,6 +89,29 @@ export const seedDatabase = internalMutation({
     } else {
       player2Id = player2._id;
       console.log("Found existing player 2:", player2Id);
+    }
+
+    // Ensure Convex Auth password accounts exist for both test players so they can sign in.
+    for (const { userId, email } of [
+      { userId: player1Id, email: player1Email },
+      { userId: player2Id, email: player2Email },
+    ]) {
+      const existingAccount = await ctx.db
+        .query("authAccounts")
+        .withIndex("providerAndAccountId", (q) =>
+          q.eq("provider", "password").eq("providerAccountId", email)
+        )
+        .unique();
+      if (!existingAccount) {
+        const secret = await new Scrypt().hash(TEST_PLAYER_PASSWORD);
+        await ctx.db.insert("authAccounts", {
+          userId,
+          provider: "password",
+          providerAccountId: email,
+          secret,
+        });
+        console.log("Created password auth account for", email);
+      }
     }
 
     // Add players as campaign members if not already members
@@ -373,6 +399,15 @@ export const clearSeedData = internalMutation({
         .collect();
       for (const membership of memberships) {
         await ctx.db.delete(membership._id);
+      }
+
+      // Delete auth accounts so the seed can re-create them cleanly
+      const accounts = await ctx.db
+        .query("authAccounts")
+        .withIndex("userIdAndProvider", (q) => q.eq("userId", player._id))
+        .collect();
+      for (const account of accounts) {
+        await ctx.db.delete(account._id);
       }
 
       // Delete the user

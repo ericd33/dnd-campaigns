@@ -15,6 +15,10 @@ interface ThreeCanvasProps {
   selectedAssetId: Id<"canvasAssets"> | null;
   onSelectAsset: (id: Id<"canvasAssets"> | null) => void;
   isGm: boolean;
+  resizeMode: boolean;
+  onAssetMenu?: (
+    menu: { assetId: Id<"canvasAssets">; x: number; y: number } | null
+  ) => void;
 }
 
 export function ThreeCanvas({
@@ -25,6 +29,8 @@ export function ThreeCanvas({
   selectedAssetId,
   onSelectAsset,
   isGm,
+  resizeMode,
+  onAssetMenu,
 }: ThreeCanvasProps) {
   const assets = useQuery(api.canvasAssets.listByScene, { sceneId });
   const cameraRef = useRef<THREE.Camera | null>(null);
@@ -77,12 +83,13 @@ export function ThreeCanvas({
 
   return (
     <div
-      className={`w-full h-full transition-colors ${
+      className={`w-full h-full select-none transition-colors ${
         isDragOverCanvas ? "bg-amber-950/30" : ""
       }`}
       onDragOver={handleDragOverCanvas}
       onDragLeave={handleDragLeaveCanvas}
       onDrop={handleDropOnCanvas}
+      onDragStart={(e) => e.preventDefault()}
     >
       <Canvas
         flat
@@ -111,36 +118,40 @@ export function ThreeCanvas({
           selectedAssetId={selectedAssetId}
           onSelectAsset={onSelectAsset}
           isGm={isGm}
+          resizeMode={resizeMode}
+          onAssetMenu={onAssetMenu}
         />
       </Canvas>
     </div>
   );
 }
 
-// Setup camera after Canvas creates it
+// Setup camera after Canvas creates it — only once per scene. User-driven
+// zoom/pan (wheel, shift+drag) must not be clobbered by unrelated re-renders
+// or viewport measurements.
 function CameraSetup({ sceneWidth, sceneHeight }: { sceneWidth: number; sceneHeight: number }) {
   const { camera, size } = useThree();
+  const initializedRef = useRef(false);
 
   useEffect(() => {
+    if (initializedRef.current) return;
     if (!(camera instanceof THREE.OrthographicCamera)) return;
+    if (size.width === 0 || size.height === 0) return;
 
-    // Calculate zoom to fit scene in viewport
     const sceneAspect = sceneWidth / sceneHeight;
     const viewportAspect = size.width / size.height;
 
-    let zoom: number;
-    if (viewportAspect > sceneAspect) {
-      zoom = size.height / sceneHeight;
-    } else {
-      zoom = size.width / sceneWidth;
-    }
+    const zoom =
+      viewportAspect > sceneAspect
+        ? size.height / sceneHeight
+        : size.width / sceneWidth;
 
-    // Position camera at center of scene, looking straight down
     camera.position.set(sceneWidth / 2, sceneHeight / 2, 100);
     camera.up.set(0, 1, 0);
     camera.lookAt(sceneWidth / 2, sceneHeight / 2, 0);
     camera.zoom = zoom * 0.9;
     camera.updateProjectionMatrix();
+    initializedRef.current = true;
   }, [camera, sceneWidth, sceneHeight, size]);
 
   return null;
@@ -189,9 +200,33 @@ interface CanvasContentProps {
   selectedAssetId: Id<"canvasAssets"> | null;
   onSelectAsset: (id: Id<"canvasAssets"> | null) => void;
   isGm: boolean;
+  resizeMode: boolean;
+  onAssetMenu?: (
+    menu: { assetId: Id<"canvasAssets">; x: number; y: number } | null
+  ) => void;
 }
 
+type ResizeHandle = "tl" | "tr" | "bl" | "br";
+
+interface ResizeState {
+  assetId: Id<"canvasAssets">;
+  handle: ResizeHandle;
+  origX: number;
+  origY: number;
+  origWidth: number;
+  origHeight: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const HANDLE_WORLD_SIZE = 16;
+const HANDLE_HIT_RADIUS = 12;
+const MIN_ASSET_SIZE = 20;
+
 function CanvasContent({
+  sceneId,
   sceneWidth,
   sceneHeight,
   backgroundImageUrl,
@@ -199,16 +234,52 @@ function CanvasContent({
   selectedAssetId,
   onSelectAsset,
   isGm,
+  resizeMode,
+  onAssetMenu,
 }: CanvasContentProps) {
   const { camera, gl } = useThree();
   const [isDragging, setIsDragging] = useState(false);
   const [draggedAssetId, setDraggedAssetId] = useState<Id<"canvasAssets"> | null>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [dragPosition, setDragPosition] = useState<{ x: number; y: number } | null>(null);
+  const [resizeState, setResizeState] = useState<ResizeState | null>(null);
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
+  const lastStreamedAtRef = useRef(0);
+  const toggleLock = useMutation(api.canvasAssets.toggleLock);
+  const lastClickRef = useRef<{ assetId: Id<"canvasAssets">; t: number } | null>(
+    null
+  );
+  const pendingClickRef = useRef<{
+    assetId: Id<"canvasAssets">;
+    screenX: number;
+    screenY: number;
+  } | null>(null);
 
-  const updateTransform = useMutation(api.canvasAssets.updateTransform);
+  const updateTransform = useMutation(
+    api.canvasAssets.updateTransform
+  ).withOptimisticUpdate((localStore, args) => {
+    const existing = localStore.getQuery(api.canvasAssets.listByScene, {
+      sceneId,
+    });
+    if (!existing) return;
+    localStore.setQuery(
+      api.canvasAssets.listByScene,
+      { sceneId },
+      existing.map((a) =>
+        a._id === args.id
+          ? {
+              ...a,
+              x: args.x ?? a.x,
+              y: args.y ?? a.y,
+              width: args.width ?? a.width,
+              height: args.height ?? a.height,
+              rotation: args.rotation ?? a.rotation,
+            }
+          : a
+      )
+    );
+  });
 
   // Handle zoom with scroll wheel
   useEffect(() => {
@@ -240,30 +311,117 @@ function CanvasContent({
         return;
       }
 
-      if (!isDragging || !draggedAssetId) return;
-
       const rect = canvas.getBoundingClientRect();
       const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       const vector = new THREE.Vector3(ndcX, ndcY, 0);
       vector.unproject(camera);
 
+      if (resizeState) {
+        const { origX, origY, origWidth, origHeight, handle } = resizeState;
+        const right = origX + origWidth;
+        const top = origY + origHeight;
+        let newX = origX;
+        let newY = origY;
+        let newW = origWidth;
+        let newH = origHeight;
+
+        if (handle === "tl") {
+          newX = Math.min(vector.x, right - MIN_ASSET_SIZE);
+          newW = right - newX;
+          newH = Math.max(MIN_ASSET_SIZE, vector.y - origY);
+        } else if (handle === "tr") {
+          newW = Math.max(MIN_ASSET_SIZE, vector.x - origX);
+          newH = Math.max(MIN_ASSET_SIZE, vector.y - origY);
+        } else if (handle === "bl") {
+          newX = Math.min(vector.x, right - MIN_ASSET_SIZE);
+          newW = right - newX;
+          newY = Math.min(vector.y, top - MIN_ASSET_SIZE);
+          newH = top - newY;
+        } else {
+          newW = Math.max(MIN_ASSET_SIZE, vector.x - origX);
+          newY = Math.min(vector.y, top - MIN_ASSET_SIZE);
+          newH = top - newY;
+        }
+
+        setResizeState({
+          ...resizeState,
+          x: newX,
+          y: newY,
+          width: newW,
+          height: newH,
+        });
+
+        const now = performance.now();
+        if (now - lastStreamedAtRef.current >= 50) {
+          lastStreamedAtRef.current = now;
+          updateTransform({
+            id: resizeState.assetId,
+            x: Math.round(newX),
+            y: Math.round(newY),
+            width: Math.round(newW),
+            height: Math.round(newH),
+          }).catch((err) => console.error("resize stream failed:", err));
+        }
+        return;
+      }
+
+      if (!isDragging || !draggedAssetId) return;
+
       const newX = vector.x - dragOffset.x;
       const newY = vector.y - dragOffset.y;
 
-      console.log("[CanvasMouseMove] newPos:", newX.toFixed(1), newY.toFixed(1));
       setDragPosition({ x: newX, y: newY });
+
+      // Stream intermediate positions to Convex so remote users see the motion.
+      const now = performance.now();
+      if (now - lastStreamedAtRef.current >= 50) {
+        lastStreamedAtRef.current = now;
+        updateTransform({
+          id: draggedAssetId,
+          x: Math.round(newX),
+          y: Math.round(newY),
+        }).catch((err) => console.error("drag stream failed:", err));
+      }
     };
 
-    const onMouseUp = () => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (resizeState) {
+        updateTransform({
+          id: resizeState.assetId,
+          x: Math.round(resizeState.x),
+          y: Math.round(resizeState.y),
+          width: Math.round(resizeState.width),
+          height: Math.round(resizeState.height),
+        }).catch((err) => console.error("resize commit failed:", err));
+        lastStreamedAtRef.current = 0;
+        setResizeState(null);
+      }
       if (isDragging && draggedAssetId && dragPosition) {
-        console.log("[CanvasMouseUp] Committing position:", dragPosition.x.toFixed(1), dragPosition.y.toFixed(1));
         updateTransform({
           id: draggedAssetId,
           x: Math.round(dragPosition.x),
           y: Math.round(dragPosition.y),
-        });
+        }).catch((err) => console.error("drag commit failed:", err));
+        lastStreamedAtRef.current = 0;
       }
+
+      // If the mousedown registered a candidate click on an asset and the
+      // pointer didn't travel far, treat it as a click and open the menu.
+      const pending = pendingClickRef.current;
+      if (pending && onAssetMenu) {
+        const dx = e.clientX - pending.screenX;
+        const dy = e.clientY - pending.screenY;
+        if (Math.hypot(dx, dy) < 4) {
+          onAssetMenu({
+            assetId: pending.assetId,
+            x: e.clientX,
+            y: e.clientY,
+          });
+        }
+      }
+      pendingClickRef.current = null;
+
       setIsDragging(false);
       setDraggedAssetId(null);
       setDragPosition(null);
@@ -279,7 +437,7 @@ function CanvasContent({
       canvas.removeEventListener("mouseup", onMouseUp);
       canvas.removeEventListener("mouseleave", onMouseUp);
     };
-  }, [camera, gl, isPanning, isDragging, draggedAssetId, dragOffset, dragPosition, panStart, updateTransform]);
+  }, [camera, gl, isPanning, isDragging, draggedAssetId, dragOffset, dragPosition, panStart, updateTransform, resizeState, onAssetMenu]);
 
   // Convert screen coordinates to world coordinates
   const screenToWorld = useCallback(
@@ -298,9 +456,12 @@ function CanvasContent({
     [camera, gl]
   );
 
-  // Handle mouse down for panning and dragging
+  // Handle mouse down for panning and dragging. Uses a native DOM event so
+  // we get exactly one call per physical click — R3F's onPointerDown can fire
+  // multiple times when the pointer intersects multiple meshes, which would
+  // make the double-click-to-unlock check trigger on a single click.
   const handleMouseDown = useCallback(
-    (e: React.MouseEvent) => {
+    (e: MouseEvent) => {
       console.log("[MouseDown] clientX:", e.clientX, "clientY:", e.clientY, "button:", e.button);
 
       if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
@@ -313,6 +474,39 @@ function CanvasContent({
       const worldPos = screenToWorld(e.clientX, e.clientY);
       console.log("[MouseDown] worldPos:", worldPos.x.toFixed(1), worldPos.y.toFixed(1));
 
+      // Resize mode: check handle hits on the currently selected asset first.
+      if (resizeMode && isGm && selectedAssetId) {
+        const selected = assets.find((a) => a._id === selectedAssetId);
+        if (selected && !selected.isLocked) {
+          const corners: { handle: ResizeHandle; x: number; y: number }[] = [
+            { handle: "bl", x: selected.x, y: selected.y },
+            { handle: "br", x: selected.x + selected.width, y: selected.y },
+            { handle: "tl", x: selected.x, y: selected.y + selected.height },
+            { handle: "tr", x: selected.x + selected.width, y: selected.y + selected.height },
+          ];
+          const hit = corners.find(
+            (c) =>
+              Math.abs(worldPos.x - c.x) <= HANDLE_HIT_RADIUS &&
+              Math.abs(worldPos.y - c.y) <= HANDLE_HIT_RADIUS
+          );
+          if (hit) {
+            setResizeState({
+              assetId: selected._id,
+              handle: hit.handle,
+              origX: selected.x,
+              origY: selected.y,
+              origWidth: selected.width,
+              origHeight: selected.height,
+              x: selected.x,
+              y: selected.y,
+              width: selected.width,
+              height: selected.height,
+            });
+            return;
+          }
+        }
+      }
+
       // Check if clicking on an asset
       for (let i = assets.length - 1; i >= 0; i--) {
         const asset = assets[i];
@@ -324,8 +518,42 @@ function CanvasContent({
           worldPos.y <= asset.y + asset.height
         ) {
           console.log("[MouseDown] HIT asset:", asset.assetName, "canMove:", asset.canMove);
-          onSelectAsset(asset._id);
 
+          // Locked assets are non-interactive on single-click. A GM can
+          // double-click to unlock them.
+          if (asset.isLocked) {
+            if (isGm) {
+              const now = performance.now();
+              const last = lastClickRef.current;
+              if (last && last.assetId === asset._id && now - last.t < 250) {
+                toggleLock({ id: asset._id }).catch((err) =>
+                  console.error("unlock failed:", err)
+                );
+                lastClickRef.current = null;
+                return;
+              }
+              lastClickRef.current = { assetId: asset._id, t: now };
+            }
+            return;
+          }
+
+          // Fresh mousedown on an unlocked asset closes any open menu; the
+          // menu re-opens on mouseup if the pointer didn't drift.
+          onAssetMenu?.(null);
+          onSelectAsset(asset._id);
+          lastClickRef.current = null;
+
+          // Only GMs see the asset action menu (actions are GM-only).
+          if (isGm) {
+            pendingClickRef.current = {
+              assetId: asset._id,
+              screenX: e.clientX,
+              screenY: e.clientY,
+            };
+          }
+
+          // Resize handles are hit-tested before the asset body (above), so
+          // clicking the body while in resize mode still starts a drag.
           if (asset.canMove) {
             const offset = {
               x: worldPos.x - asset.x,
@@ -343,14 +571,21 @@ function CanvasContent({
 
       // Clicked on empty space
       onSelectAsset(null);
+      onAssetMenu?.(null);
+      lastClickRef.current = null;
+      pendingClickRef.current = null;
     },
-    [assets, screenToWorld, onSelectAsset]
+    [assets, screenToWorld, onSelectAsset, resizeMode, isGm, selectedAssetId, onAssetMenu, toggleLock]
   );
 
+  useEffect(() => {
+    const canvas = gl.domElement;
+    canvas.addEventListener("mousedown", handleMouseDown);
+    return () => canvas.removeEventListener("mousedown", handleMouseDown);
+  }, [gl, handleMouseDown]);
+
   return (
-    <group
-      onPointerDown={handleMouseDown as unknown as (e: THREE.Event) => void}
-    >
+    <group>
       {/* Background */}
       <Background
         width={sceneWidth}
@@ -362,15 +597,36 @@ function CanvasContent({
       <GridOverlay width={sceneWidth} height={sceneHeight} />
 
       {/* Assets */}
-      {assets.map((asset) => (
-        <AssetSprite
-          key={asset._id}
-          asset={asset}
-          isSelected={selectedAssetId === asset._id}
-          isGm={isGm}
-          dragPosition={draggedAssetId === asset._id ? dragPosition : null}
-        />
-      ))}
+      {assets.map((asset) => {
+        const previewRect =
+          resizeState && resizeState.assetId === asset._id
+            ? {
+                x: resizeState.x,
+                y: resizeState.y,
+                width: resizeState.width,
+                height: resizeState.height,
+              }
+            : draggedAssetId === asset._id && dragPosition
+              ? {
+                  x: dragPosition.x,
+                  y: dragPosition.y,
+                  width: asset.width,
+                  height: asset.height,
+                }
+              : null;
+        return (
+          <AssetSprite
+            key={asset._id}
+            asset={asset}
+            isSelected={selectedAssetId === asset._id}
+            isGm={isGm}
+            previewRect={previewRect}
+            showResizeHandles={
+              isGm && resizeMode && selectedAssetId === asset._id && !asset.isLocked
+            }
+          />
+        );
+      })}
     </group>
   );
 }
@@ -442,10 +698,17 @@ interface AssetSpriteProps {
   asset: Asset;
   isSelected: boolean;
   isGm: boolean;
-  dragPosition: { x: number; y: number } | null;
+  previewRect: { x: number; y: number; width: number; height: number } | null;
+  showResizeHandles: boolean;
 }
 
-function AssetSprite({ asset, isSelected, isGm, dragPosition }: AssetSpriteProps) {
+function AssetSprite({
+  asset,
+  isSelected,
+  isGm,
+  previewRect,
+  showResizeHandles,
+}: AssetSpriteProps) {
   const texture = useTextureLoader(asset.imageUrl);
 
   // Debug logging
@@ -456,22 +719,23 @@ function AssetSprite({ asset, isSelected, isGm, dragPosition }: AssetSpriteProps
   const opacity = asset.isVisible ? 1 : 0.3;
   const zPos = asset.zIndex * 0.01;
 
-  // Use drag position if actively dragging, otherwise use asset position
-  const x = dragPosition ? dragPosition.x : asset.x;
-  const y = dragPosition ? dragPosition.y : asset.y;
+  const x = previewRect ? previewRect.x : asset.x;
+  const y = previewRect ? previewRect.y : asset.y;
+  const width = previewRect ? previewRect.width : asset.width;
+  const height = previewRect ? previewRect.height : asset.height;
 
   return (
     <group
       position={[
-        x + asset.width / 2,
-        y + asset.height / 2,
+        x + width / 2,
+        y + height / 2,
         zPos,
       ]}
       rotation={[0, 0, (asset.rotation * Math.PI) / 180]}
     >
       {/* Asset image */}
       <mesh>
-        <planeGeometry args={[asset.width, asset.height]} />
+        <planeGeometry args={[width, height]} />
         <meshBasicMaterial
           key={texture ? asset.imageUrl : "no-texture"}
           map={texture}
@@ -484,23 +748,54 @@ function AssetSprite({ asset, isSelected, isGm, dragPosition }: AssetSpriteProps
 
       {/* Selection outline */}
       {isSelected && (
-        <SelectionOutline width={asset.width} height={asset.height} />
+        <SelectionOutline width={width} height={height} />
+      )}
+
+      {/* Resize anchor handles */}
+      {showResizeHandles && (
+        <ResizeHandles width={width} height={height} />
       )}
 
       {/* Lock indicator */}
       {asset.isLocked && isGm && (
-        <sprite position={[asset.width / 2 - 10, asset.height / 2 - 10, 0.02]} scale={[16, 16, 1]}>
+        <sprite position={[width / 2 - 10, height / 2 - 10, 0.02]} scale={[16, 16, 1]}>
           <spriteMaterial color="#ef4444" opacity={0.8} transparent />
         </sprite>
       )}
 
       {/* Hidden indicator (GM only) */}
       {!asset.isVisible && isGm && (
-        <sprite position={[-asset.width / 2 + 10, asset.height / 2 - 10, 0.02]} scale={[16, 16, 1]}>
+        <sprite position={[-width / 2 + 10, height / 2 - 10, 0.02]} scale={[16, 16, 1]}>
           <spriteMaterial color="#8b5cf6" opacity={0.8} transparent />
         </sprite>
       )}
     </group>
+  );
+}
+
+interface ResizeHandlesProps {
+  width: number;
+  height: number;
+}
+
+function ResizeHandles({ width, height }: ResizeHandlesProps) {
+  const hw = width / 2;
+  const hh = height / 2;
+  const positions: [number, number][] = [
+    [-hw, -hh], // BL
+    [hw, -hh], // BR
+    [-hw, hh], // TL
+    [hw, hh], // TR
+  ];
+  return (
+    <>
+      {positions.map(([px, py], i) => (
+        <mesh key={i} position={[px, py, 0.03]}>
+          <planeGeometry args={[HANDLE_WORLD_SIZE, HANDLE_WORLD_SIZE]} />
+          <meshBasicMaterial color="#f59e0b" toneMapped={false} />
+        </mesh>
+      ))}
+    </>
   );
 }
 

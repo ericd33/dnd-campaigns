@@ -1,158 +1,135 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+type DiceType = "d4" | "d6" | "d8" | "d10" | "d12" | "d20" | "d100";
 
 interface DiceBoxComponentProps {
-  diceType: "d20";
+  diceType: DiceType;
   results: number[];
+  onRollSettled?: () => void;
+  onRollComplete?: () => void;
+}
+
+const SCRIPT_SOURCES = [
+  "/dice/libs/three.min.js",
+  "/dice/libs/cannon.min.js",
+  "/dice/libs/teal.js",
+  "/dice/dice.js",
+];
+
+function loadScriptOnce(src: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[data-dice-src="${src}"]`
+    );
+    if (existing) {
+      if (existing.dataset.loaded === "true") return resolve();
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`Failed to load ${src}`)), { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = false;
+    script.dataset.diceSrc = src;
+    script.addEventListener("load", () => {
+      script.dataset.loaded = "true";
+      resolve();
+    }, { once: true });
+    script.addEventListener("error", () => reject(new Error(`Failed to load ${src}`)), { once: true });
+    document.head.appendChild(script);
+  });
+}
+
+let loadAllPromise: Promise<void> | null = null;
+function loadDiceLibrary(): Promise<void> {
+  if (loadAllPromise) return loadAllPromise;
+  loadAllPromise = (async () => {
+    for (const src of SCRIPT_SOURCES) {
+      await loadScriptOnce(src);
+    }
+  })().catch((err) => {
+    loadAllPromise = null;
+    throw err;
+  });
+  return loadAllPromise;
 }
 
 export default function DiceBoxComponent({
   diceType,
   results,
+  onRollSettled,
+  onRollComplete,
 }: DiceBoxComponentProps) {
-  const diceBoxRef = useRef<any>(null);
-  const isInitializedRef = useRef(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<DiceBoxInstance | null>(null);
+  const rolledRef = useRef(false);
+  const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
 
-  // Initialize DiceBox on mount
   useEffect(() => {
-    const initDiceBox = async () => {
-      try {
-        console.log("[DiceBox] Starting initialization...");
-
-        // Wait for DOM element to be available
-        let attempts = 0;
-        const maxAttempts = 50;
-        while (!document.getElementById("dice-box-container") && attempts < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 10));
-          attempts++;
-        }
-
-        if (!document.getElementById("dice-box-container")) {
-          throw new Error("dice-box-container element not found after waiting");
-        }
-
-        console.log("[DiceBox] DOM element found");
-
-        // Dynamically import DiceBox to avoid SSR issues
-        const DiceBox = (await import("@3d-dice/dice-box")).default;
-        console.log("[DiceBox] DiceBox module imported");
-
-        if (isInitializedRef.current) {
-          console.log("[DiceBox] Already initialized, skipping");
+    let cancelled = false;
+    loadDiceLibrary()
+      .then(() => {
+        if (cancelled) return;
+        if (!containerRef.current) return;
+        if (!window.DICE) {
+          setError("Dice library loaded but DICE global missing");
           return;
         }
-
-        // DiceBox v1.1.0+ API: config object as single argument
-        console.log("[DiceBox] Creating DiceBox instance...");
-        const box = new DiceBox({
-          selector: "#dice-box-container",
-          assetPath: "/@3d-dice/dice-box/",
-          scale: 8,
-          gravity: 2,
-          theme: "default",
-        });
-
-        console.log("[DiceBox] Calling init()...");
-        await box.init();
-        console.log("[DiceBox] Initialization complete!");
-
-        diceBoxRef.current = box;
-        isInitializedRef.current = true;
-        setIsLoading(false);
-      } catch (err) {
-        console.error("[DiceBox] Initialization failed:", err);
-        setError(String(err));
-        setIsLoading(false);
-      }
-    };
-
-    initDiceBox();
+        boxRef.current = new window.DICE.dice_box(containerRef.current);
+        setReady(true);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(String(err));
+      });
 
     return () => {
-      // Clear dice and cleanup on unmount
-      if (diceBoxRef.current) {
-        try {
-          diceBoxRef.current.clear();
-        } catch (err) {
-          console.warn("Error clearing DiceBox on unmount:", err);
-        }
+      cancelled = true;
+      try {
+        boxRef.current?.clear();
+      } catch {
+        // ignore
       }
+      boxRef.current = null;
     };
   }, []);
 
-  // Roll dice when results change
   useEffect(() => {
-    // Add small delay to ensure initialization is complete
-    const rollTimeout = setTimeout(() => {
-      if (!isInitializedRef.current) {
-        console.log("[DiceBox] Not initialized yet, skipping roll");
-        return;
+    if (!ready || rolledRef.current || results.length === 0) return;
+    const box = boxRef.current;
+    if (!box) return;
+
+    rolledRef.current = true;
+    const forced = [...results];
+    box.setDice(`${results.length}${diceType}`);
+    box.start_throw(
+      () => forced,
+      () => {
+        onRollSettled?.();
+        if (onRollComplete) setTimeout(onRollComplete, 2500);
       }
-
-      if (results.length === 0) {
-        console.log("[DiceBox] No results to roll");
-        return;
-      }
-
-      if (!diceBoxRef.current) {
-        console.log("[DiceBox] DiceBox reference is null");
-        return;
-      }
-
-      // Roll a d20 with the server-determined result using @notation
-      const result = results[0]; // Use first result for d20
-      console.log(`[DiceBox] Rolling 1d20@${result}...`);
-
-      diceBoxRef.current
-        .roll(`1d20@${result}`)
-        .then(() => {
-          console.log("[DiceBox] Roll completed successfully");
-        })
-        .catch((err: any) => {
-          console.error("[DiceBox] Failed to roll dice:", err);
-        });
-    }, 100);
-
-    return () => clearTimeout(rollTimeout);
-  }, [results]);
-
-  // Log roll attempts
-  React.useEffect(() => {
-    if (results.length > 0) {
-      console.log("[DiceBox] Rolling with results:", results);
-    }
-  }, [results]);
+    );
+  }, [ready, results, diceType, onRollSettled, onRollComplete]);
 
   return (
     <>
       <div
-        id="dice-box-container"
-        style={{
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          width: "100%",
-          height: "100%",
-          backgroundColor: "transparent",
-          pointerEvents: "none",
-          zIndex: 50,
-        }}
+        ref={containerRef}
+        className="absolute inset-0"
+        style={{ width: "100%", height: "100%" }}
       />
-      {isLoading && (
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div className="text-white text-sm">Initializing dice...</div>
+      {!ready && !error && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+          <p className="text-sm text-white/70 animate-pulse">Loading dice...</p>
         </div>
       )}
       {error && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/50 pointer-events-auto">
-          <div className="bg-red-900 text-white p-4 rounded-lg">
-            <p className="font-bold">DiceBox Error</p>
-            <p className="text-sm">{error}</p>
+        <div className="absolute inset-0 flex items-center justify-center">
+          <div className="rounded-lg bg-red-900/90 p-4 text-white max-w-sm">
+            <p className="font-bold">Dice Error</p>
+            <p className="text-sm mt-1">{error}</p>
           </div>
         </div>
       )}

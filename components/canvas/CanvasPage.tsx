@@ -1,21 +1,21 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useMutation } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { Id } from "../../convex/_generated/dataModel";
 import Link from "next/link";
 import { ThreeCanvas } from "./ThreeCanvas";
+import { AssetContextMenu } from "./AssetContextMenu";
 import { AssetLibrarySidebar } from "./AssetLibrarySidebar";
 import { SceneSelector } from "./SceneSelector";
 import { LayerPanel } from "./LayerPanel";
 import { DiceDrawer } from "../dice/DiceDrawer";
+import type { DiceType } from "../dice/DiceDrawer";
 import { DiceRollHistory } from "../dice/DiceRollHistory";
 import { ThreeDiceScene } from "../dice/ThreeDiceScene";
-
-interface ActiveRoll {
-  results: number[];
-}
+import { useDiceSounds } from "../dice/useDiceSounds";
+import { isNatural1, isNatural20 } from "../dice/diceUtils";
 
 interface CanvasPageProps {
   campaignId: Id<"campaigns">;
@@ -34,23 +34,95 @@ export function CanvasPage({
   const [leftPanelTab, setLeftPanelTab] = useState<"assets" | "layers">(
     "assets"
   );
-  const [activeRoll, setActiveRoll] = useState<ActiveRoll | null>(null);
+  const [dismissedRollId, setDismissedRollId] =
+    useState<Id<"diceRolls"> | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [resizeMode, setResizeMode] = useState(false);
+  const [assetMenu, setAssetMenu] = useState<{
+    assetId: Id<"canvasAssets">;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const activeScene = useQuery(api.scenes.getActive, { campaignId });
   const scenes = useQuery(api.scenes.list, { campaignId });
+  const latestRoll = useQuery(api.diceRolls.getLatest, { campaignId });
   const roll = useMutation(api.diceRolls.roll);
 
-  const handleDiceRoll = async () => {
+  // Latch the roll that existed when we first loaded the page so we don't
+  // auto-replay an old animation on mount.
+  const [baselineRollId, setBaselineRollId] = useState<
+    Id<"diceRolls"> | null | undefined
+  >(undefined);
+  if (latestRoll !== undefined && baselineRollId === undefined) {
+    setBaselineRollId(latestRoll?._id ?? null);
+  }
+
+  const shouldShowRoll =
+    latestRoll &&
+    baselineRollId !== undefined &&
+    latestRoll._id !== baselineRollId &&
+    latestRoll._id !== dismissedRollId;
+
+  const [pendingRollId, setPendingRollId] = useState<Id<"diceRolls"> | null>(
+    null
+  );
+  const [flashResult, setFlashResult] = useState<{
+    id: Id<"diceRolls">;
+    total: number;
+    crit: "nat20" | "nat1" | null;
+  } | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startedRollIdRef = useRef<Id<"diceRolls"> | null>(null);
+
+  const { playYay, playAaw } = useDiceSounds();
+
+  useEffect(() => {
+    if (!shouldShowRoll || !latestRoll) return;
+    if (startedRollIdRef.current === latestRoll._id) return;
+    startedRollIdRef.current = latestRoll._id;
+    setPendingRollId(latestRoll._id);
+  }, [shouldShowRoll, latestRoll]);
+
+  const handleRollSettled = useCallback(() => {
+    if (!latestRoll) return;
+    const nat20 = isNatural20(latestRoll);
+    const nat1 = isNatural1(latestRoll);
+    if (nat20) playYay();
+    else if (nat1) playAaw();
+
+    setPendingRollId(null);
+    setFlashResult({
+      id: latestRoll._id,
+      total: latestRoll.total,
+      crit: nat20 ? "nat20" : nat1 ? "nat1" : null,
+    });
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => setFlashResult(null), 2500);
+  }, [latestRoll, playYay, playAaw]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  const rollingNotation =
+    latestRoll && pendingRollId === latestRoll._id
+      ? `${latestRoll.count}${latestRoll.diceType}${
+          latestRoll.modifier !== 0
+            ? `${latestRoll.modifier > 0 ? "+" : ""}${latestRoll.modifier}`
+            : ""
+        }`
+      : null;
+
+  const handleDiceRoll = async (diceType: DiceType, count: number) => {
     try {
-      const result = await roll({
+      await roll({
         campaignId,
-        diceType: "d20",
-        count: 1,
+        diceType,
+        count,
         modifier: 0,
-      });
-      setActiveRoll({
-        results: result.results,
       });
     } catch (error) {
       console.error("Failed to roll dice:", error);
@@ -142,15 +214,30 @@ export function CanvasPage({
         {/* Main Canvas Area */}
         <main className="flex-1 relative bg-slate-950 overflow-hidden">
           {activeScene ? (
-            <ThreeCanvas
-              sceneId={activeScene._id}
-              sceneWidth={activeScene.width}
-              sceneHeight={activeScene.height}
-              backgroundImageUrl={activeScene.backgroundImageUrl}
-              selectedAssetId={selectedAssetId}
-              onSelectAsset={setSelectedAssetId}
-              isGm={isGm}
-            />
+            <>
+              <ThreeCanvas
+                sceneId={activeScene._id}
+                sceneWidth={activeScene.width}
+                sceneHeight={activeScene.height}
+                backgroundImageUrl={activeScene.backgroundImageUrl}
+                selectedAssetId={selectedAssetId}
+                onSelectAsset={setSelectedAssetId}
+                isGm={isGm}
+                resizeMode={resizeMode}
+                onAssetMenu={isGm ? setAssetMenu : undefined}
+              />
+              {isGm && assetMenu && (
+                <AssetContextMenu
+                  assetId={assetMenu.assetId}
+                  screenX={assetMenu.x}
+                  screenY={assetMenu.y}
+                  resizeMode={resizeMode}
+                  onToggleResize={() => setResizeMode((v) => !v)}
+                  onLock={() => setSelectedAssetId(null)}
+                  onClose={() => setAssetMenu(null)}
+                />
+              )}
+            </>
           ) : (
             <div className="absolute inset-0 flex items-center justify-center">
               <div className="text-center">
@@ -164,14 +251,6 @@ export function CanvasPage({
             </div>
           )}
 
-          {/* 3D Dice Overlay - positioned on canvas */}
-          {activeRoll && (
-            <ThreeDiceScene
-              diceType="d20"
-              results={activeRoll.results}
-              onClear={() => setActiveRoll(null)}
-            />
-          )}
         </main>
 
         {/* Right Drawer - Dice & History (collapsible) */}
@@ -213,11 +292,68 @@ export function CanvasPage({
 
             {/* Roll History */}
             <div className="flex-1 overflow-y-auto">
-              <DiceRollHistory campaignId={campaignId} />
+              <DiceRollHistory
+                campaignId={campaignId}
+                pendingRollId={pendingRollId}
+              />
             </div>
           </aside>
         </div>
       </div>
+
+      {/* Rolling / result badge — fixed top-center */}
+      {(rollingNotation || flashResult) && (
+        <div
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[110] pointer-events-none"
+          aria-live="polite"
+        >
+          {rollingNotation ? (
+            <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-slate-900/90 border border-amber-500/60 shadow-lg shadow-black/40 backdrop-blur-sm">
+              <div className="w-3 h-3 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
+              <span className="text-sm font-semibold text-amber-300 animate-pulse">
+                Rolling {rollingNotation}…
+              </span>
+            </div>
+          ) : flashResult ? (
+            <div
+              className={`px-4 py-2 rounded-full bg-slate-900/90 shadow-lg shadow-black/40 backdrop-blur-sm border ${
+                flashResult.crit === "nat20"
+                  ? "border-green-500/70"
+                  : flashResult.crit === "nat1"
+                  ? "border-red-500/70"
+                  : "border-amber-500/60"
+              }`}
+            >
+              <span
+                className={`text-sm font-bold ${
+                  flashResult.crit === "nat20"
+                    ? "text-green-300"
+                    : flashResult.crit === "nat1"
+                    ? "text-red-300"
+                    : "text-amber-300"
+                }`}
+              >
+                {flashResult.crit === "nat20"
+                  ? `NATURAL 20!`
+                  : flashResult.crit === "nat1"
+                  ? `CRITICAL FAIL!`
+                  : `Rolled ${flashResult.total}`}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* Dice Roll Modal — fixed overlay, fully decoupled from canvas */}
+      {shouldShowRoll && latestRoll && (
+        <ThreeDiceScene
+          key={latestRoll._id}
+          diceType={latestRoll.diceType as DiceType}
+          results={latestRoll.results}
+          onSettled={handleRollSettled}
+          onClose={() => setDismissedRollId(latestRoll._id)}
+        />
+      )}
     </div>
   );
 }
